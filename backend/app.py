@@ -6,6 +6,8 @@ import mediapipe as mp
 import numpy as np
 from tensorflow.keras.models import load_model
 import json
+from collections import deque
+import time
 
 app = Flask(__name__)
 CORS(app)
@@ -15,14 +17,17 @@ model = load_model("airboard_model_v2.h5")
 with open("label_map.json", "r") as f:
     label_map = json.load(f)
 
-# === Prediction helper ===
+# Reverse label map
+index_to_label = {int(k): v for k, v in label_map.items()}
+
+# === Preprocess (same as training) ===
 def preprocess_and_predict(img):
     non_zero_count = np.count_nonzero(img)
     print("🖍 Non-zero pixels in canvas:", non_zero_count)
 
-    if non_zero_count < 100:  # 🔽 lowered from 300
+    if non_zero_count < 100:
         print("⚠️ Not enough drawing detected.")
-        return "", 0.0
+        return "unknown", 0.0
 
     y_nonzero, x_nonzero = np.nonzero(img)
     top, bottom = np.min(y_nonzero), np.max(y_nonzero)
@@ -42,14 +47,16 @@ def preprocess_and_predict(img):
     final_img = padded.astype("float32") / 255.0
     final_img = final_img.reshape(1, 28, 28, 1)
 
-    # 👁 Show canvas for debugging
-    cv2.imshow("Canvas Being Predicted", padded)
-    cv2.waitKey(1)
-
     prediction = model.predict(final_img)[0]
     confidence = np.max(prediction)
     predicted_idx = np.argmax(prediction)
-    letter = label_map[str(predicted_idx)]
+    letter = index_to_label[predicted_idx]
+
+    print(f"🔍 Predicted: {letter} ({confidence:.2f})")
+
+    if confidence < 0.7 or letter == "unknown":
+        return "unknown", confidence
+
     return letter, confidence
 
 # === MediaPipe Setup ===
@@ -67,9 +74,25 @@ is_camera_running = False
 predicted_text = ""
 lock = threading.Lock()
 
+# Store recent fingertip positions for smoothing
+points_queue = deque(maxlen=5)
+
+# === Smooth Drawing Function ===
+def draw_smooth_line(img, x1, y1, x2, y2, color, thickness):
+    """Draws a smooth line by interpolating between points."""
+    dist = int(np.hypot(x2 - x1, y2 - y1))
+    if dist == 0:
+        cv2.circle(img, (x1, y1), thickness // 2, color, -1)
+        return
+    for i in range(dist):
+        t = i / dist
+        xi = int(x1 * (1 - t) + x2 * t)
+        yi = int(y1 * (1 - t) + y2 * t)
+        cv2.circle(img, (xi, yi), thickness // 2, color, -1)
+
 # === Drawing and Prediction Thread ===
 def capture_frames():
-    global cap, output_frame, drawing, prev_x, prev_y, canvas, predicted_text
+    global cap, output_frame, drawing, prev_x, prev_y, canvas, predicted_text, is_camera_running
 
     while is_camera_running:
         success, frame = cap.read()
@@ -83,19 +106,28 @@ def capture_frames():
         if result.multi_hand_landmarks:
             for hand_landmarks in result.multi_hand_landmarks:
                 h, w, _ = frame.shape
-                index = hand_landmarks.landmark[8]
+                index = hand_landmarks.landmark[8]  # Index fingertip
                 x, y = int(index.x * w), int(index.y * h)
 
                 if drawing:
+                    # Add to smoothing queue
+                    points_queue.append((x, y))
+                    smooth_x = int(np.mean([p[0] for p in points_queue]))
+                    smooth_y = int(np.mean([p[1] for p in points_queue]))
+
                     if prev_x is not None and prev_y is not None:
-                        cv2.line(canvas, (prev_x, prev_y), (x, y), 255, 8)
-                    prev_x, prev_y = x, y
-                    cv2.circle(frame, (x, y), 5, (0, 0, 255), -1)
+                        draw_smooth_line(canvas, prev_x, prev_y, smooth_x, smooth_y, 255, 8)
+
+                    prev_x, prev_y = smooth_x, smooth_y
+
+                    # Draw fingertip marker
+                    cv2.circle(frame, (smooth_x, smooth_y), 5, (0, 0, 255), -1)
                 else:
                     prev_x, prev_y = None, None
 
                 mp_draw.draw_landmarks(frame, hand_landmarks, mp_hands.HAND_CONNECTIONS)
 
+        # Combine feed + drawing
         canvas_bgr = cv2.cvtColor(canvas, cv2.COLOR_GRAY2BGR)
         combo = cv2.addWeighted(frame, 0.5, canvas_bgr, 0.5, 0)
 
@@ -106,6 +138,7 @@ def capture_frames():
         with lock:
             output_frame = combo.copy()
 
+# === API Endpoints ===
 @app.route('/start-camera', methods=['POST'])
 def start_camera():
     global cap, is_camera_running
@@ -135,11 +168,12 @@ def stop_camera():
 def predict():
     global canvas, predicted_text
     letter, conf = preprocess_and_predict(canvas)
-    if conf > 0.7:
-        predicted_text = letter
+    predicted_text = letter if letter != "unknown" else ""
+    if letter == "unknown":
+        return jsonify({"label": "", "confidence": float(conf)})
+    else:
         canvas[:] = 0
         return jsonify({"label": letter, "confidence": float(conf)})
-    return jsonify({"label": "", "confidence": 0.0})
 
 @app.route('/clear', methods=['POST'])
 def clear():
@@ -147,6 +181,21 @@ def clear():
     canvas[:] = 0
     predicted_text = ""
     return "Canvas cleared", 200
+
+@app.route('/set-drawing', methods=['POST'])
+def set_drawing():
+    global drawing, prev_x, prev_y, points_queue
+    data = request.get_json()
+    new_state = bool(data.get("enabled", False))
+
+    # If we are enabling drawing, reset previous point & clear smoothing queue
+    if new_state and not drawing:
+        prev_x, prev_y = None, None
+        points_queue.clear()
+
+    drawing = new_state
+    print(f"✏️ Drawing mode set to: {drawing}")
+    return jsonify({"drawing": drawing})
 
 @app.route('/video')
 def video_feed():
@@ -167,4 +216,8 @@ def video_feed():
     return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 if __name__ == '__main__':
+    # Warm up model to avoid initial lag
+    dummy_input = np.zeros((1, 28, 28, 1), dtype="float32")
+    model.predict(dummy_input)
+
     app.run(debug=True, port=5000, threaded=True)
